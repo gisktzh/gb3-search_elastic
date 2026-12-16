@@ -7,18 +7,12 @@ variables:
   DOCKER_TLS_CERTDIR: ""
   CA_CERTIFICATE: "$ZS_CERTIFICATE"
   WORK_DIR: gb3-search
-  TARGET_ENVIRONMENT:
-    value: "staging"
-    options:
-      - "staging"
-      - "uat"
-      - "production"
-    description: "deploy target ('staging' by default)"
 
-build:
+.build:
   image: docker:29.10.2
   stage: build
   tags: [docker]
+  services:
   services:
     - name: docker:29.10.2-dind
       command:
@@ -26,35 +20,66 @@ build:
         - -c
         - echo "$CA_CERTIFICATE" > /usr/local/share/ca-certificates/proxyzs.crt && update-ca-certificates && dockerd-entrypoint.sh || exit
   before_script:
-    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker info
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - . scripts/pipeline/prepare_image_tag.sh
   script:
     - docker compose -f docker-compose.ktzh.yml build --pull
     - docker compose -f docker-compose.ktzh.yml push
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: manual
+    - when: never
 
+build:staging:
+  extends: .build
+  variables:
+    TARGET_ENV: staging
 
-deploy:
+build:uat:
+  extends: .build
+  variables:
+    TARGET_ENV: uat
+
+build:production:
+  extends: .build
+  variables:
+    TARGET_ENV: production
+
+.deploy:
   image: ubuntu:26.04
   stage: deploy
   tags: [docker]
-  rules:
-    - if: $TARGET_ENVIRONMENT == "staging"
-      variables:
-        SSH_HOST: $SSH_HOST_STAGING_BACKEND
-        SSH_KEY: $SSH_KEY_STAGING_BACKEND
-    - if: $TARGET_ENVIRONMENT == "uat"
-      variables:
-        SSH_HOST: $SSH_HOST_UAT_BACKEND
-        SSH_KEY: $SSH_KEY_UAT_BACKEND
   before_script:
     - apt-get -yq update
-    - apt-get -yqq install openssh-client
-    - install -m 600 -D /dev/null ~/.ssh/id_rsa
-    - echo "$SSH_KEY" | base64 -d > ~/.ssh/id_rsa
-    - ssh-keyscan -H $SSH_HOST > ~/.ssh/known_hosts
-    - ssh $SSH_USER@$SSH_HOST "docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY"
+    - . scripts/pipeline/prepare_ssh_key_for_target_env.sh
+    - . scripts/pipeline/prepare_image_tag.sh
   script:
-    - scp docker-compose.ktzh.yml $SSH_USER@$SSH_HOST:~/$WORK_DIR/
-    - ssh $SSH_USER@$SSH_HOST "cd $WORK_DIR && docker compose -f docker-compose.ktzh.yml up -d --pull always && exit"
+    - . scripts/pipeline/deploy_to_target_env.sh
   after_script:
     - rm -rf ~/.ssh
-  when: manual
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: on_success
+    - when: never
+
+deploy:staging:
+  extends: .deploy
+  variables:
+    TARGET_ENV: staging
+  needs:
+    - build:staging
+
+deploy:uat:
+  extends: .deploy
+  variables:
+    TARGET_ENV: uat
+  needs:
+    - build:uat
+
+deploy:production:
+  extends: .deploy
+  variables:
+    TARGET_ENV: production
+  needs:
+    - build:production
